@@ -1209,53 +1209,27 @@ function S.NewFadeSegs(z, color)
 end
 
 -- peak: "center" | "left" | "right"; alpha profile fades to 0 away from peak
-S.HG = { key = nil, t = 0 }
-function S.FX.hdrGlowData(col)
-    if not S.FX.ok then return nil end
-    if not S.Env.matcha then return S.FX.glow() end
-    local key = S.hexOf(col)
-    if S.HG.key ~= key and os.clock() - S.HG.t > 0.25 then
-        local r, g, b = col.R * 255, col.G * 255, col.B * 255
-        local ok, t = pcall(S.FX.rgba, 48, 48, function(x, y)
-            local d = math.sqrt((x + 0.5 - 24) ^ 2 + (y + 0.5 - 24) ^ 2) / 10.5
-            return r, g, b, math.exp(-d * d) * 255
-        end)
-        if ok then S.HG.text, S.HG.key = t, key end
-        S.HG.t = os.clock()
-    end
-    return S.HG.text
-end
 S.CapCache, S.CapN = {}, 0
-S.Const.HDR_GLOW_PAD = 3
-function S.FX.capsule(kind, L, col)
+function S.FX.hdrLine(L, col)
     if not S.FX.ok then return nil end
     L = math.max(8, math.floor(L / 4 + 0.5) * 4)
-    local h = kind == "line" and 3 or 9
-    local pad = kind == "line" and 0 or S.Const.HDR_GLOW_PAD
-    local W = L + 2 * pad
-    local key = kind .. L .. (S.Env.matcha and S.hexOf(col) or "")
+    local h = 3
+    local key = "hdrLine" .. L .. (S.Env.matcha and S.hexOf(col) or "")
     local c = S.CapCache[key]
     if c ~= nil then return c or nil, L, h end
     if S.CapN > 96 then S.CapCache, S.CapN = {}, 0 end
     local rad = h / 2
     local function a(x, y)
-        local xl = x - pad
-        local fx = math.clamp(1 - xl / L, 0, 1)
-        fx = fx * fx
-        if kind == "line" then
-            local d = math.sqrt((x - math.clamp(x, rad, L - rad)) ^ 2 + (y - rad) ^ 2)
-            return math.clamp(1 - d, 0, 1) * fx
-        end
-        local dx = (xl - math.clamp(xl, 1.5, L - 1.5)) / 1.35
-        local dy = (y - rad) / 2
-        return math.exp(-(dx * dx + dy * dy)) * fx
+        local fx = math.clamp(1 - x / L, 0, 1)
+        local d = math.sqrt((x - math.clamp(x, rad, L - rad)) ^ 2 + (y - rad) ^ 2)
+        return math.clamp(1 - d, 0, 1) * fx * fx
     end
     local ok, d
     if S.Env.matcha then
         local cr, cg, cb = col.R * 255, col.G * 255, col.B * 255
-        ok, d = pcall(S.FX.rgba, W, h, function(x, y) return cr, cg, cb, a(x + 0.5, y + 0.5) * 255 end)
+        ok, d = pcall(S.FX.rgba, L, h, function(x, y) return cr, cg, cb, a(x + 0.5, y + 0.5) * 255 end)
     else
-        ok, d = pcall(S.FX.image, W, h, a)
+        ok, d = pcall(S.FX.image, L, h, a)
     end
     c = ok and d or false
     S.CapCache[key] = c
@@ -1286,51 +1260,35 @@ function S.hdrW(o)
     end
     return S.TW(o)
 end
-function S.headerGlow(sec, tx, ty, tw, lx1, lx2, vis)
+function S.headerLine(sec, ty, lx1, lx2, vis)
     local col = S.Theme.C1
-    local td = S.FX.hdrGlowData(col)
-    if not td then return end
     local n = S.Const.FADE_N
-    local tg, lg, ln = sec.hsegs[n + 1], sec.hsegs[n + 2], sec.hsegs[n + 3]
-    if not tg then
-        tg = S.New("Image", { Data = td, Color = col, Transparency = 0, ZIndex = 32, Visible = false, Size = Vector2.new(1, 1) })
-        lg = S.New("Image", { Color = col, Transparency = 0, ZIndex = 32, Visible = false, Size = Vector2.new(1, 1) })
-        ln = S.New("Image", { Color = col, Transparency = 0, ZIndex = 33, Visible = false, Size = Vector2.new(1, 1) })
-        sec.hsegs[n + 1], sec.hsegs[n + 2], sec.hsegs[n + 3] = tg, lg, ln
-        sec.hgKey = S.HG.key
-    end
-    if S.Env.matcha and sec.hgKey ~= S.HG.key then tg.Data, sec.hgKey = td, S.HG.key end
-    local a = sec.inK or 1
-    tg.Color = col
-    tg.Visible = vis
-    if vis then
-        S.FX.place(tg, tx + tw / 2, ty + 7, tw + 34, 30)
-        tg.Transparency = 0.32 * a
-    end
     local L = lx2 - lx1
     local lineOn = vis and L >= 8
+    local ln = sec.hsegs[n + 1]
+    if not ln then
+        if not lineOn or not S.FX.ok then return end
+        ln = S.New("Image", { Color = col, Transparency = 0, ZIndex = 33, Visible = false, Size = Vector2.new(1, 1) })
+        sec.hsegs[n + 1] = ln
+    end
     local now = os.clock()
     if lineOn and (not S.Env.matcha or sec.capKey == nil or now - (sec.capT or 0) > 0.25) then
-        local ld, Lq, lh = S.FX.capsule("line", L, col)
-        local gd, _, gh = S.FX.capsule("glow", L, col)
-        if ld and gd then
+        local ld, Lq, lh = S.FX.hdrLine(L, col)
+        if ld then
             local key = Lq .. (S.Env.matcha and S.hexOf(col) or "")
-            if sec.capKey ~= key then ln.Data, lg.Data, sec.capKey, sec.capT = ld, gd, key, now end
-            sec.capLH, sec.capGH, sec.capLq = lh, gh, Lq
+            if sec.capKey ~= key then ln.Data, sec.capKey, sec.capT = ld, key, now end
+            sec.capLH = lh
         end
     end
-    local capOn = lineOn and sec.capKey ~= nil
-    ln.Visible, lg.Visible = capOn, capOn
-    if not capOn then return end
+    local on = lineOn and sec.capKey ~= nil
+    ln.Visible = on
+    if not on then return end
     for i = 1, n do sec.hsegs[i].Visible = false end
     local K = S.K or 1
     local yc = math.floor((ty + 7) * K + 0.5) / K + 0.5 / K
-    ln.Color, lg.Color = col, col
+    ln.Color = col
     ln.Position, ln.Size = Vector2.new(lx1, yc - sec.capLH / 2), Vector2.new(L, sec.capLH)
-    local gp = S.Const.HDR_GLOW_PAD * L / (sec.capLq or L)
-    lg.Position, lg.Size = Vector2.new(lx1 - gp, yc - sec.capGH / 2), Vector2.new(L + 2 * gp, sec.capGH)
-    ln.Transparency = 0.55 * a * S.Cfg.opacity
-    lg.Transparency = 0.4 * a
+    ln.Transparency = 0.55 * (sec.inK or 1) * S.Cfg.opacity
 end
 function S.layoutFade(segs, x1, x2, yy, peak, baseA, visible)
     local span = x2 - x1
@@ -5964,7 +5922,7 @@ function S.relayoutRaw()
             local hdrW = S.hdrW(sec.hdr)
             local hlx = sx + 2 + hdrW + 6
             S.layoutFade(sec.hsegs, math.min(hlx, sx + swid), sx + swid, sy + 7, "left", 0.55 * sec.inK, S.Win.visible and hdrVis)
-            S.headerGlow(sec, sx + 2, sy, hdrW, math.min(hlx, sx + swid), sx + swid, S.Win.visible and hdrVis)
+            S.headerLine(sec, sy, math.min(hlx, sx + swid), sx + swid, S.Win.visible and hdrVis)
 
             local py = sy + 18
             local innerX = sx + 12
