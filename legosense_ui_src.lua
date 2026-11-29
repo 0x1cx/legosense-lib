@@ -10379,7 +10379,21 @@ function S.homePing()
     local ok, v = pcall(function() return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue() end)
     if ok and type(v) == "number" then return math.floor(v + 0.5) end
     local ok2, pg = pcall(function() return game:GetService("Players").LocalPlayer:GetNetworkPing() * 2000 end)
-    return ok2 and math.floor(pg + 0.5) or nil
+    if ok2 and type(pg) == "number" then return math.floor(pg + 0.5) end
+    local ok3, gp = pcall(function() return tonumber(GetPingValue()) end)
+    return ok3 and gp and math.floor(gp + 0.5) or nil
+end
+function S.homePlayers(P)
+    local n = #P:GetPlayers()
+    local max = P.MaxPlayers
+    return max and (n .. " / " .. max) or tostring(n)
+end
+function S.homeServerTime()
+    local t = workspace.DistributedGameTime
+    if type(t) == "number" then return t end
+    _G.LS_JOINED = _G.LS_JOINED or {}
+    _G.LS_JOINED[game.JobId] = _G.LS_JOINED[game.JobId] or os.clock()
+    return os.clock() - _G.LS_JOINED[game.JobId]
 end
 -- Rejoin: back into this same server. Server hop: the public server list (games.roblox.com), a random other server
 -- with free slots; none found -> toast.
@@ -10455,7 +10469,18 @@ function S.Library:CreateHome(opts)
     if S.Cfg.openTab == "Home" then S.switchTab(tab.index) end -- the window starts on Settings; "Home" must switch explicitly
     local P = game:GetService("Players")
     local lp = P.LocalPlayer
-    local function who() return S.Cfg.streamer and "Player" or (lp and lp.DisplayName or "Player") end
+    local function who() return S.Cfg.streamer and "Player" or S.displayName end
+    if not (S.okDisp and S.plrDisp and #tostring(S.plrDisp) > 0) then
+        task.spawn(function()
+            local ok, j = pcall(function()
+                return game:GetService("HttpService"):JSONDecode(S.httpGet("https://users.roblox.com/v1/users/" .. tostring(lp.UserId)))
+            end)
+            if ok and type(j) == "table" and type(j.displayName) == "string" and #j.displayName > 0 then
+                S.displayName = j.displayName
+                S.Win.dirty = true
+            end
+        end)
+    end
     local exe = "Unknown"
     pcall(function() exe = tostring((identifyexecutor())) end)
     local region = "--"
@@ -10539,11 +10564,16 @@ function S.Library:CreateHome(opts)
     local st = sub.Session:CreateTiles{ Columns = 2, Tiles = {
         { Title = "FPS", Sub = "", Live = true }, { Title = "Ping", Sub = "", Live = true },
         { Title = "Players", Sub = "", Live = true }, { Title = "Session", Sub = "" } } }
-    local sv = sub.Server:CreateTiles{ Columns = 2, Tiles = {
-        { Title = "Region", Sub = "" }, { Title = "Latency", Sub = "", Live = true },
-        { Title = "Players", Sub = "", Live = true }, { Title = "In server for", Sub = "" },
-        { Title = "Rejoin", Sub = "This server", Callback = function() S.rejoin() end },
-        { Title = "Server hop", Sub = "Another server", Callback = function() S.serverHop() end } } }
+    local svTiles = {
+        { Title = "Latency", Sub = "", Live = true }, { Title = "Players", Sub = "", Live = true },
+        { Title = "In server for", Sub = "" } }
+    if not S.Env.matcha then
+        table.insert(svTiles, 1, { Title = "Region", Sub = "" })
+        svTiles[#svTiles + 1] = { Title = "Rejoin", Sub = "Same", Callback = function() S.rejoin() end }
+        svTiles[#svTiles + 1] = { Title = "Server hop", Sub = "New", Callback = function() S.serverHop() end }
+    end
+    local sv = sub.Server:CreateTiles{ Columns = 2, Tiles = svTiles }
+    local svOff = S.Env.matcha and 0 or 1
     -- left: Community
     if opts.Discord then
         local dc = tab:CreateSection({ Title = "Community", Side = "left" })
@@ -10562,12 +10592,13 @@ function S.Library:CreateHome(opts)
         st:SetTile(1, nil, tostring(fps))
         local pg = S.homePing()
         st:SetTile(2, nil, pg and (pg .. " ms") or "--")
-        st:SetTile(3, nil, #P:GetPlayers() .. " / " .. P.MaxPlayers)
+        local players = S.homePlayers(P)
+        st:SetTile(3, nil, players)
         st:SetTile(4, nil, S.homeClock(os.clock() - t0))
-        sv:SetTile(1, nil, region)
-        sv:SetTile(2, nil, pg and (pg .. " ms") or "--")
-        sv:SetTile(3, nil, #P:GetPlayers() .. " / " .. P.MaxPlayers)
-        sv:SetTile(4, nil, S.homeClock(workspace.DistributedGameTime))
+        if svOff == 1 then sv:SetTile(1, nil, region) end
+        sv:SetTile(svOff + 1, nil, pg and (pg .. " ms") or "--")
+        sv:SetTile(svOff + 2, nil, players)
+        sv:SetTile(svOff + 3, nil, S.homeClock(S.homeServerTime()))
         -- also rebuild when the found count changes (favorited options whose tabs are made after the Home)
         if fav.dirty or #S.favSorted() ~= #fav.list then fav.dirty = false buildFavs() end
     end
