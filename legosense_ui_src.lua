@@ -499,8 +499,9 @@ function S.FX.crc(b, s, e)
     return bit32.bxor(c, 0xFFFFFFFF)
 end
 -- px: buffer of w*h*2 bytes (grey, alpha) -> PNG file as a string
-function S.FX.png(w, h, px)
-    local rowLen = 1 + w * 2
+function S.FX.png(w, h, px, ct, bpp)
+    ct, bpp = ct or 4, bpp or 2
+    local rowLen = 1 + w * bpp
     local raw = h * rowLen
     local nb = math.max(1, math.ceil(raw / 65535))
     local zl = 2 + raw + 5 * nb + 4
@@ -509,10 +510,10 @@ function S.FX.png(w, h, px)
     local function u8(v) buffer.writeu8(b, o, v) o += 1 end
     local function u32(v) u8(bit32.rshift(v, 24)) u8(bit32.band(bit32.rshift(v, 16), 255)) u8(bit32.band(bit32.rshift(v, 8), 255)) u8(bit32.band(v, 255)) end
     for _, v in ipairs({ 137, 80, 78, 71, 13, 10, 26, 10 }) do u8(v) end
-    u32(13) local cs = o u8(73) u8(72) u8(68) u8(82) u32(w) u32(h) u8(8) u8(4) u8(0) u8(0) u8(0) u32(S.FX.crc(b, cs, o))
+    u32(13) local cs = o u8(73) u8(72) u8(68) u8(82) u32(w) u32(h) u8(8) u8(ct) u8(0) u8(0) u8(0) u32(S.FX.crc(b, cs, o))
     u32(zl) cs = o u8(73) u8(68) u8(65) u8(84) u8(0x78) u8(0x01)
     local r = buffer.create(raw)
-    for y = 0, h - 1 do buffer.writeu8(r, y * rowLen, 0) buffer.copy(r, y * rowLen + 1, px, y * w * 2, w * 2) end
+    for y = 0, h - 1 do buffer.writeu8(r, y * rowLen, 0) buffer.copy(r, y * rowLen + 1, px, y * w * bpp, w * bpp) end
     local pos = 0
     for i = 1, nb do
         local n = math.min(65535, raw - pos)
@@ -536,6 +537,20 @@ function S.FX.image(w, h, f)
         end
     end
     return S.FX.png(w, h, px)
+end
+function S.FX.rgba(w, h, f)
+    local px = buffer.create(w * h * 4)
+    for y = 0, h - 1 do
+        for x = 0, w - 1 do
+            local i = (y * w + x) * 4
+            local r, g, b, a = f(x, y)
+            buffer.writeu8(px, i, math.clamp(math.floor(r + 0.5), 0, 255))
+            buffer.writeu8(px, i + 1, math.clamp(math.floor(g + 0.5), 0, 255))
+            buffer.writeu8(px, i + 2, math.clamp(math.floor(b + 0.5), 0, 255))
+            buffer.writeu8(px, i + 3, math.clamp(math.floor(a + 0.5), 0, 255))
+        end
+    end
+    return S.FX.png(w, h, px, 6, 4)
 end
 -- cached by key; nil when images can't be made here
 function S.FX.get(key, w, h, f)
@@ -1194,6 +1209,129 @@ function S.NewFadeSegs(z, color)
 end
 
 -- peak: "center" | "left" | "right"; alpha profile fades to 0 away from peak
+S.HG = { key = nil, t = 0 }
+function S.FX.hdrGlowData(col)
+    if not S.FX.ok then return nil end
+    if not S.Env.matcha then return S.FX.glow() end
+    local key = S.hexOf(col)
+    if S.HG.key ~= key and os.clock() - S.HG.t > 0.25 then
+        local r, g, b = col.R * 255, col.G * 255, col.B * 255
+        local ok, t = pcall(S.FX.rgba, 48, 48, function(x, y)
+            local d = math.sqrt((x + 0.5 - 24) ^ 2 + (y + 0.5 - 24) ^ 2) / 10.5
+            return r, g, b, math.exp(-d * d) * 255
+        end)
+        if ok then S.HG.text, S.HG.key = t, key end
+        S.HG.t = os.clock()
+    end
+    return S.HG.text
+end
+S.CapCache, S.CapN = {}, 0
+S.Const.HDR_GLOW_PAD = 3
+function S.FX.capsule(kind, L, col)
+    if not S.FX.ok then return nil end
+    L = math.max(8, math.floor(L / 4 + 0.5) * 4)
+    local h = kind == "line" and 3 or 9
+    local pad = kind == "line" and 0 or S.Const.HDR_GLOW_PAD
+    local W = L + 2 * pad
+    local key = kind .. L .. (S.Env.matcha and S.hexOf(col) or "")
+    local c = S.CapCache[key]
+    if c ~= nil then return c or nil, L, h end
+    if S.CapN > 96 then S.CapCache, S.CapN = {}, 0 end
+    local rad = h / 2
+    local function a(x, y)
+        local xl = x - pad
+        local fx = math.clamp(1 - xl / L, 0, 1)
+        fx = fx * fx
+        if kind == "line" then
+            local d = math.sqrt((x - math.clamp(x, rad, L - rad)) ^ 2 + (y - rad) ^ 2)
+            return math.clamp(1 - d, 0, 1) * fx
+        end
+        local dx = (xl - math.clamp(xl, 1.5, L - 1.5)) / 1.35
+        local dy = (y - rad) / 2
+        return math.exp(-(dx * dx + dy * dy)) * fx
+    end
+    local ok, d
+    if S.Env.matcha then
+        local cr, cg, cb = col.R * 255, col.G * 255, col.B * 255
+        ok, d = pcall(S.FX.rgba, W, h, function(x, y) return cr, cg, cb, a(x + 0.5, y + 0.5) * 255 end)
+    else
+        ok, d = pcall(S.FX.image, W, h, a)
+    end
+    c = ok and d or false
+    S.CapCache[key] = c
+    S.CapN = S.CapN + 1
+    return c or nil, L, h
+end
+S.MTW = {}
+function S.hdrW(o)
+    if not S.Env.matcha then return S.TW(o) end
+    local text, size, font = tostring(o.Text or ""), S.FS - 1, S.FontIds[S.Cfg.font] or 0
+    local key = text .. "|" .. size .. "|" .. font
+    local w = S.MTW[key]
+    if w then return w end
+    local ok, v = pcall(function()
+        local m = S.mtwProbe
+        if not m then
+            m = Drawing.new("Text")
+            m.Visible = false
+            S.mtwProbe = m
+            table.insert(S.onUnloadList, function() pcall(function() m:Remove() end) end)
+        end
+        m.Font, m.Size, m.Text = font, size, text
+        return m.TextBounds.X
+    end)
+    if ok and type(v) == "number" and v > 0 then
+        S.MTW[key] = v
+        return v
+    end
+    return S.TW(o)
+end
+function S.headerGlow(sec, tx, ty, tw, lx1, lx2, vis)
+    local col = S.Theme.C1
+    local td = S.FX.hdrGlowData(col)
+    if not td then return end
+    local n = S.Const.FADE_N
+    local tg, lg, ln = sec.hsegs[n + 1], sec.hsegs[n + 2], sec.hsegs[n + 3]
+    if not tg then
+        tg = S.New("Image", { Data = td, Color = col, Transparency = 0, ZIndex = 32, Visible = false, Size = Vector2.new(1, 1) })
+        lg = S.New("Image", { Color = col, Transparency = 0, ZIndex = 32, Visible = false, Size = Vector2.new(1, 1) })
+        ln = S.New("Image", { Color = col, Transparency = 0, ZIndex = 33, Visible = false, Size = Vector2.new(1, 1) })
+        sec.hsegs[n + 1], sec.hsegs[n + 2], sec.hsegs[n + 3] = tg, lg, ln
+        sec.hgKey = S.HG.key
+    end
+    if S.Env.matcha and sec.hgKey ~= S.HG.key then tg.Data, sec.hgKey = td, S.HG.key end
+    local a = sec.inK or 1
+    tg.Color = col
+    tg.Visible = vis
+    if vis then
+        S.FX.place(tg, tx + tw / 2, ty + 7, tw + 34, 30)
+        tg.Transparency = 0.32 * a
+    end
+    local L = lx2 - lx1
+    local lineOn = vis and L >= 8
+    local now = os.clock()
+    if lineOn and (not S.Env.matcha or sec.capKey == nil or now - (sec.capT or 0) > 0.25) then
+        local ld, Lq, lh = S.FX.capsule("line", L, col)
+        local gd, _, gh = S.FX.capsule("glow", L, col)
+        if ld and gd then
+            local key = Lq .. (S.Env.matcha and S.hexOf(col) or "")
+            if sec.capKey ~= key then ln.Data, lg.Data, sec.capKey, sec.capT = ld, gd, key, now end
+            sec.capLH, sec.capGH, sec.capLq = lh, gh, Lq
+        end
+    end
+    local capOn = lineOn and sec.capKey ~= nil
+    ln.Visible, lg.Visible = capOn, capOn
+    if not capOn then return end
+    for i = 1, n do sec.hsegs[i].Visible = false end
+    local K = S.K or 1
+    local yc = math.floor((ty + 7) * K + 0.5) / K + 0.5 / K
+    ln.Color, lg.Color = col, col
+    ln.Position, ln.Size = Vector2.new(lx1, yc - sec.capLH / 2), Vector2.new(L, sec.capLH)
+    local gp = S.Const.HDR_GLOW_PAD * L / (sec.capLq or L)
+    lg.Position, lg.Size = Vector2.new(lx1 - gp, yc - sec.capGH / 2), Vector2.new(L + 2 * gp, sec.capGH)
+    ln.Transparency = 0.55 * a * S.Cfg.opacity
+    lg.Transparency = 0.4 * a
+end
 function S.layoutFade(segs, x1, x2, yy, peak, baseA, visible)
     local span = x2 - x1
     if span < 8 or not visible then
@@ -3054,6 +3192,10 @@ do
     local wr = S.FX.ok and S.FX.get("svWhite", 128, 2, function(x) return 1 - x / 127 end)
     local wl = S.FX.ok and S.FX.get("rampIn", 128, 2, function(x) return x / 127 end)
     local br = S.FX.ok and S.FX.get("svBlack", 2, 128, function(_, y) return y / 127 end)
+    if S.Env.matcha and br then
+        local ok, d = pcall(S.FX.rgba, 2, 128, function(_, y) return 0, 0, 0, y / 127 * 255 end)
+        br = ok and d or br
+    end
     local solid = S.FX.ok and S.FX.solid()
     if wr and wl and br and solid then
         S.Pick.useImg = true
@@ -5819,8 +5961,10 @@ function S.relayoutRaw()
             sec.hdr.Position = Vector2.new(sx + 2, sy)
             sec.hdr.Color = (S.Drag.sec == sec) and S.Theme.C1 or S.Theme.Header
             sec.hdr.Text = S.truncate(sec.title, swid - 4)
-            local hlx = sx + 2 + S.TW(sec.hdr) + 6
+            local hdrW = S.hdrW(sec.hdr)
+            local hlx = sx + 2 + hdrW + 6
             S.layoutFade(sec.hsegs, math.min(hlx, sx + swid), sx + swid, sy + 7, "left", 0.55 * sec.inK, S.Win.visible and hdrVis)
+            S.headerGlow(sec, sx + 2, sy, hdrW, math.min(hlx, sx + swid), sx + swid, S.Win.visible and hdrVis)
 
             local py = sy + 18
             local innerX = sx + 12
@@ -6332,6 +6476,22 @@ function S.relayoutRaw()
                 pcall(function() o.Rounding = S.CR(4) end)
             end
             S.Pick.svBase.Color = S.hsv2rgb(S.Pick.h, 1, 1)
+            if S.Env.matcha then
+                local key = math.floor(S.Pick.h * 360 + 0.5)
+                if S.Pick.svKey ~= key then
+                    local c = S.hsv2rgb(S.Pick.h, 1, 1)
+                    local ok, d = pcall(S.FX.rgba, 4, 4, function() return c.R * 255, c.G * 255, c.B * 255, 255 end)
+                    if ok then S.Pick.svBase.Data = d S.Pick.svKey = key end
+                end
+                if not S.Pick.hueData then
+                    local ok, d = pcall(S.FX.rgba, 256, 1, function(k)
+                        local c = S.hsv2rgb(k / 255, 0.92, 0.95)
+                        return c.R * 255, c.G * 255, c.B * 255, 255
+                    end)
+                    S.Pick.hueData = ok and d or ""
+                    if ok then S.Pick.hueImg.Data = d end
+                end
+            end
             if not S.Pick.hueData then -- one 256 x 1 BGR TGA, made on first open
                 local ok, d = pcall(function()
                     local W = 256
@@ -6393,6 +6553,13 @@ function S.relayoutRaw()
                 S.Pick.alphaImg.Position, S.Pick.alphaImg.Size = Vector2.new(S.Pick.gx, S.Pick.ay), Vector2.new(gridW, 12)
                 pcall(function() S.Pick.alphaImg.Rounding = 6 end)
                 S.Pick.alphaImg.Color = pc
+                if S.Env.matcha then
+                    local key = S.hexOf(pc)
+                    if S.Pick.alphaKey ~= key then
+                        local ok, d = pcall(S.FX.rgba, 128, 2, function(x) return pc.R * 255, pc.G * 255, pc.B * 255, x / 127 * 255 end)
+                        if ok then S.Pick.alphaImg.Data = d S.Pick.alphaKey = key end
+                    end
+                end
             end
             for i = 1, #S.Pick.alphaSegs do
                 local xA = math.floor(S.Pick.gx + (i - 1) * aw)
