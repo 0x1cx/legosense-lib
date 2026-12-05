@@ -21,7 +21,16 @@ do
     local okD, dnew = pcall(function() return Drawing.new end)
     env.drawing = okD and type(dnew) == "function"
     env.filesystem = type(isfile) == "function" and type(readfile) == "function" and type(writefile) == "function"
-    env.input = type(iskeypressed) == "function" and type(ismouse1pressed) == "function"
+    local function answers(f, ...)
+        if type(f) ~= "function" then return false end
+        local ok, r = pcall(f, ...)
+        return ok and type(r) == "boolean"
+    end
+    local nativeKey = env.matcha and type(iskeypressed) == "function" or answers(iskeypressed, 0x41)
+    local nativeM1 = env.matcha and type(ismouse1pressed) == "function" or answers(ismouse1pressed)
+    local nativeM2 = env.matcha and type(ismouse2pressed) == "function" or answers(ismouse2pressed)
+    env.input = nativeKey and nativeM1 and nativeM2
+    env.inputNative = { key = nativeKey, m1 = nativeM1, m2 = nativeM2 }
 
     -- filesystem: no-ops when missing (every library call site is pcall'd)
     if not env.filesystem then
@@ -35,6 +44,7 @@ do
     end
 
     -- input: Windows VK codes -> UserInputService, only for globals the executor doesn't provide
+    local isKey, isM1, isM2 = iskeypressed, ismouse1pressed, ismouse2pressed
     if not env.input then
         local okU, UIS = pcall(function() return game:GetService("UserInputService") end)
         -- held state from input events: these still fire while LegoSense blocks game input (sink + modal
@@ -59,9 +69,9 @@ do
             local ok, d = pcall(UIS.IsMouseButtonPressed, UIS, t)
             return ok and d
         end
-        if type(ismouse1pressed) ~= "function" then ismouse1pressed = function() return mouseDown(Enum.UserInputType.MouseButton1) end end
-        if type(ismouse2pressed) ~= "function" then ismouse2pressed = function() return mouseDown(Enum.UserInputType.MouseButton2) end end
-        if type(iskeypressed) ~= "function" then
+        if not nativeM1 then isM1 = function() return mouseDown(Enum.UserInputType.MouseButton1) end end
+        if not nativeM2 then isM2 = function() return mouseDown(Enum.UserInputType.MouseButton2) end end
+        if not nativeKey then
             local KC = Enum.KeyCode
             local VK = {
                 [0x08] = KC.Backspace, [0x09] = KC.Tab, [0x0D] = KC.Return,
@@ -76,9 +86,9 @@ do
             for i = 0, 9 do VK[0x30 + i] = KC[digits[i + 1]] end
             for i = 0x41, 0x5A do VK[i] = KC[string.char(i)] end
             for i = 0x70, 0x7B do VK[i] = KC["F" .. (i - 0x6F)] end
-            iskeypressed = function(vk)
-                if vk == 0x01 then return ismouse1pressed() end
-                if vk == 0x02 then return ismouse2pressed() end
+            isKey = function(vk)
+                if vk == 0x01 then return isM1() end
+                if vk == 0x02 then return isM2() end
                 if vk == 0x04 then return mouseDown(Enum.UserInputType.MouseButton3) end
                 local kc = VK[vk]
                 if not (okU and kc) then return false end
@@ -87,6 +97,20 @@ do
                 return ok and d
             end
         end
+    end
+    do
+        local rawKey, rawM1, rawM2 = isKey, isM1, isM2
+        local function safe(f, ...)
+            local ok, d = pcall(f, ...)
+            return ok and d == true
+        end
+        env.isKey = function(vk)
+            if type(vk) ~= "number" or vk ~= vk or vk < 1 or vk > 254 then return false end
+            return safe(rawKey, math.floor(vk))
+        end
+        env.isM1 = function() return safe(rawM1) end
+        env.isM2 = function() return safe(rawM2) end
+        iskeypressed, ismouse1pressed, ismouse2pressed = env.isKey, env.isM1, env.isM2
     end
     if type(setrobloxinput) ~= "function" then setrobloxinput = function() end end
 
@@ -109,6 +133,31 @@ do
         warn("[legosense] no Drawing library - running headless (flags/config only)")
     end
 
+    local dead = rawget(_G, "LS_DEAD_DRAWINGS") or setmetatable({}, { __mode = "k" })
+    _G.LS_DEAD_DRAWINGS = dead
+    local exeLow = string.lower(tostring(env.executor or ""))
+    local destroyOnly = exeLow == "xeno" or exeLow:find("^wave") ~= nil
+    local rawFree = destroyOnly and function(o) o:Destroy() end or function(o) o:Remove() end
+    env.free = function(o)
+        if o == nil or dead[o] then return end
+        dead[o] = true
+        local reg = rawget(_G, "LS_ALL_DRAWINGS")
+        if type(reg) == "table" then reg[o] = nil end
+        rawFree(o)
+    end
+
+    local native = env.matcha or string.lower(tostring(env.executor or "")):find("potassium", 1, true) ~= nil
+    if env.drawing and not native then
+        local okL, layer = pcall(function()
+            local o = Drawing.new("Square")
+            local g = game:GetService("CoreGui"):FindFirstChild("Drawing")
+            pcall(env.free, o)
+            return g and g:IsA("ScreenGui") and g or nil
+        end)
+        env.drawLayer = okL and layer or nil
+    end
+    env.guiDraw = env.drawing and not native and (env.executor == "Solara" or env.drawLayer ~= nil)
+
     _G.FALUI_ENV = env
 end
 -- ========== END ENVIRONMENT ==========
@@ -119,7 +168,7 @@ if _G.FALUI and _G.FALUI.Unload then pcall(_G.FALUI.Unload) end
 do
     local reg = rawget(_G, "LS_ALL_DRAWINGS")
     if type(reg) == "table" then
-        for o in pairs(reg) do pcall(function() o.Visible = false end) pcall(function() o:Remove() end) end
+        for o in pairs(reg) do pcall(function() o.Visible = false end) pcall(_G.FALUI_ENV.free, o) end
     end
     _G.LS_ALL_DRAWINGS = setmetatable({}, { __mode = "k" })
 end
@@ -127,6 +176,8 @@ end
 local S = {}
 
 S.Env = _G.FALUI_ENV
+S.isKey, S.isM1, S.isM2 = S.Env.isKey, S.Env.isM1, S.Env.isM2
+S.drawFree = S.Env.free
 
 -- GET that works on Matcha (game:HttpGet / httpget) and on regular executors (request fallbacks).
 -- Callers pcall it; it returns the body string or errors.
@@ -147,14 +198,27 @@ end
 -- Matcha-only ones (Corner, Rounding, ...): there each object is wrapped so a failing write is
 -- dropped and never retried, instead of erroring every frame and killing relayout.
 S.BadProps = {}
+S.WrapState = setmetatable({}, { __mode = "k" })
+S.IMG_SWAP = 0.3
 function S.wrapDrawing(o, t)
     local bad = S.BadProps[t]
     if not bad then bad = {} S.BadProps[t] = bad end
-    return setmetatable({}, {
+    local W = { o = o, gen = 0, P = (t == "Image" and S.Env.guiDraw) and {} or nil }
+    local p = setmetatable({}, {
         __index = function(_, k)
-            local ok, v = pcall(function() return o[k] end)
+            local cur = W.o
+            if (k == "Remove" or k == "Destroy") and W.back then
+                return function()
+                    S.wrapCancel(W)
+                    pcall(S.drawFree, W.back)
+                    W.back = nil
+                    return S.drawFree(W.o)
+                end
+            end
+            if k == "Remove" or k == "Destroy" then return function() return S.drawFree(cur) end end
+            local ok, v = pcall(function() return cur[k] end)
             if not ok then return nil end
-            if type(v) == "function" then return function(_, ...) return v(o, ...) end end
+            if type(v) == "function" then return function(_, ...) return v(cur, ...) end end
             return v
         end,
         __newindex = function(_, k, v)
@@ -162,15 +226,138 @@ function S.wrapDrawing(o, t)
             -- Solara saves each Image.Data as {hash}.png and deletes it after loading; the same picture set again while
             -- that delete is pending logs "Access is denied" / "BLOCKED file path" to the game console. A unique tail
             -- (ignored by the decoders) keeps every file name new.
-            if k == "Data" and type(v) == "string" and S.Env.executor == "Solara" then
-                S.DataSeq = (S.DataSeq or 0) + 1
-                v = v .. "\0" .. S.DataSeq
+            if k == "Data" and type(v) == "string" and W.P then
+                if W.data == v then return end
+                local raw = v
+                if S.Env.executor == "Solara" then
+                    S.DataSeq = (S.DataSeq or 0) + 1
+                    v = v .. "\0" .. S.DataSeq
+                end
+                if W.swap then W.data = raw return S.wrapSwap(W, v) end
+                S.wrapCancel(W)
+                if pcall(function() W.o.Data = v end) then W.data = raw end
+                return
+            elseif W.pending then
+                pcall(function() W.back[k] = (k == "Transparency") and 0.01 or v end)
             end
             -- Never blacklist a core property. A write can fail because an object was just removed, and blacklisting
             -- Visible would then hide every Text and Image object.
-            if not pcall(function() o[k] = v end) and not S.CoreProps[k] then bad[k] = true end
+            if pcall(function() W.o[k] = v end) then
+                if W.P and k ~= "Data" then W.P[k] = v end
+            elseif not S.CoreProps[k] then bad[k] = true end
         end,
     })
+    S.WrapState[p] = W
+    return p
+end
+function S.wrapCancel(W)
+    if not W.pending then return end
+    W.gen, W.pending, W.next = W.gen + 1, false, nil
+    pcall(function() W.back.Visible = false end)
+end
+S.IMG_RATE, S.IMG_LOAD_MAX = 5e5, 10
+function S.wrapSwap(W, d)
+    if W.pending then W.next = d return end
+    local b = W.back
+    if not b then
+        local ok, n = pcall(Drawing.new, "Image")
+        if not ok or not n then pcall(function() W.o.Data = d end) return end
+        if _G.LS_ALL_DRAWINGS then _G.LS_ALL_DRAWINGS[n] = true end
+        b, W.back = n, n
+    end
+    W.gen, W.pending, W.next = W.gen + 1, true, nil
+    local gen, lab, mark = W.gen, nil, nil
+    pcall(function()
+        b.Visible = false
+        lab = S.imgLabel(W, b)
+        for k, v in pairs(W.P) do
+            if k ~= "Visible" and k ~= "Transparency" then pcall(function() b[k] = v end) end
+        end
+        b.Transparency = 0.01
+        mark = lab and lab.Image
+        b.Data = d
+        b.Visible = true
+    end)
+    local t0, limit = os.clock(), lab and S.IMG_LOAD_MAX or S.IMG_SWAP + #d / S.IMG_RATE
+    local function step()
+        if W.gen ~= gen or S.unloaded then return end
+        local ok, ready = pcall(function() return lab.Image ~= mark and lab.Image ~= "" and lab.IsLoaded == true end)
+        if not (lab and ok and ready) and os.clock() - t0 < limit then return task.delay(lab and 0 or 0.1, step) end
+        if W.next then
+            local n = W.next
+            W.pending = false
+            return S.wrapSwap(W, n)
+        end
+        if lab and not (ok and ready) then
+            W.pending, W.loaded, W.data = false, false, nil
+            pcall(function() b.Visible = false end)
+            return
+        end
+        W.loaded = lab ~= nil
+        local old = W.o
+        W.pending, W.o, W.back = false, b, old
+        pcall(function() b.Transparency = W.P.Transparency or 1 b.Visible = W.P.Visible == true end)
+        pcall(function() old.Visible = false end)
+    end
+    task.delay(lab and 0 or S.IMG_SWAP, step)
+end
+function S.imgLabel(W, b)
+    W.labs = W.labs or setmetatable({}, { __mode = "k" })
+    local lab = W.labs[b]
+    if lab ~= nil then return lab or nil end
+    S.LabSeq = (S.LabSeq or 0) + 1
+    local c = Color3.new((S.LabSeq % 200) / 200, 0.987, 0.031)
+    pcall(function() b.Color = c end)
+    lab = S.findLabel(c)
+    pcall(function() b.Color = W.P.Color or Color3.new(1, 1, 1) end)
+    W.labs[b] = lab or false
+    return lab
+end
+function S.findLabel(c)
+    if S.ImgLayer == false then return nil end
+    local function hit(g)
+        local ok, yes = pcall(function()
+            local k = g.ImageColor3
+            return g:IsA("ImageLabel") and not g.Visible and math.abs(k.R - c.R) + math.abs(k.G - c.G) + math.abs(k.B - c.B) < 0.004
+        end)
+        return ok and yes
+    end
+    if S.ImgLayer then
+        local ok, list = pcall(S.ImgLayer.GetChildren, S.ImgLayer)
+        if ok then for _, g in ipairs(list) do if hit(g) then return g end end end
+    end
+    for _, r in ipairs(S.drawRoots()) do
+        local ok, list = pcall(r.GetDescendants, r)
+        if ok then for _, g in ipairs(list) do if hit(g) then S.ImgLayer = g.Parent return g end end end
+    end
+    if not S.ImgLayer then S.ImgLayer = false end
+    return nil
+end
+function S.drawRoots()
+    if S.Env.drawLayer then return { S.Env.drawLayer } end
+    local roots = {}
+    if type(gethui) == "function" then
+        local ok, h = pcall(gethui)
+        if ok and typeof(h) == "Instance" then roots[#roots + 1] = h end
+    end
+    pcall(function() roots[#roots + 1] = game:GetService("CoreGui") end)
+    return roots
+end
+function S.imgW(p)
+    local e = p and S.ScaleLogical[p]
+    return S.WrapState[e and e.o or p]
+end
+function S.imgSwap(p)
+    local W = S.imgW(p)
+    if W and W.P then W.swap = true end
+end
+function S.imgBusy(p)
+    local W = S.imgW(p)
+    return W ~= nil and W.pending == true
+end
+function S.imgLoaded(p)
+    local W = S.imgW(p)
+    return W ~= nil and W.loaded == true
 end
 S.CoreProps = { Visible = true, Position = true, Size = true, Color = true, Transparency = true, Text = true, Data = true,
     ZIndex = true, Thickness = true, Filled = true, Font = true, From = true, To = true, Radius = true, Outline = true,
@@ -181,15 +368,17 @@ S.CoreProps = { Visible = true, Position = true, Size = true, Color = true, Tran
 -- Nothing overlaps, so see-through fills stay even. Writes are queued and the geometry is rebuilt once
 -- per frame (S.rrFlush after S.frame), only for squares that are visible.
 S.RRQueue = {}
+S.RRAll = setmetatable({}, { __mode = "k" })
 S.RR_FWD = { Color = true, Transparency = true, ZIndex = true, Thickness = true }
 function S.roundRect(base)
     local st = { base = base, pos = Vector2.new(0, 0), size = Vector2.new(0, 0), r = 0, filled = true, vis = false, transp = 1, z = 1, thick = 1 }
+    S.RRAll[st] = true
     return setmetatable({}, {
         __index = function(_, k)
             if k == "Remove" or k == "Destroy" then
                 return function()
-                    st.removed = true S.rrFree(st) pcall(function() base:Remove() end)
-                    if st.img then pcall(function() st.img:Remove() end) st.img = nil end
+                    st.removed = true S.rrFree(st) pcall(S.drawFree, base)
+                    if st.img then pcall(S.drawFree, st.img) st.img = nil end
                 end
             end
             if k == "Position" then return st.pos elseif k == "Size" then return st.size
@@ -231,7 +420,7 @@ function S.roundRect(base)
     })
 end
 function S.rrFree(st)
-    if st.all then for _, o in ipairs(st.all) do pcall(function() o:Remove() end) end end
+    if st.all then for _, o in ipairs(st.all) do pcall(S.drawFree, o) end end
     st.all, st.cov, st.n9 = nil, nil, nil
 end
 function S.rrMk(st, t)
@@ -481,8 +670,19 @@ end
 -- in Lua and tinted with Image.Color. Needs buffer + bit32; S.FX.ok is false where they're missing (then every
 -- effect that needs an image is skipped and the old drawing path is used).
 -- Solara takes an Image's Rounding write but ignores it (reads back nil): its rounded fills use the strip fallback.
--- shortcut: matched by executor name, switch to a Rounding read-back probe once checked on Potassium.
-S.FX = { cache = {}, noImgRound = S.Env.executor == "Solara" }
+S.FX = { cache = {}, noImgRound = S.Env.guiDraw == true }
+function S.FX.imgRoundIgnored()
+    local name = string.lower(tostring(S.Env.executor or ""))
+    if S.Env.matcha or not S.Env.drawing or name:find("potassium", 1, true) then return false end
+    local r
+    local ok = pcall(function()
+        local o = Drawing.new("Image")
+        pcall(function() o.Rounding = 4 r = o.Rounding end)
+        pcall(S.drawFree, o)
+    end)
+    return not ok or r ~= 4
+end
+if not S.FX.noImgRound and S.FX.imgRoundIgnored() then S.FX.noImgRound = true end
 S.FX.ok = pcall(function()
     local t = {}
     for i = 0, 255 do
@@ -609,6 +809,37 @@ function S.FX.place(g, cx, cy, sw, sh)
     g.Size = Vector2.new(sw, sh)
 end
 -- rounded fills through one Image with native Rounding (off Matcha; Matcha has native Corner)
+S.IMG_CHECK_MAX = 5
+function S.FX.imgCheck()
+    if not (S.Env.guiDraw and S.FX.ok and not S.FX.no9) then return end
+    local d = S.FX.solid()
+    local ok, o = pcall(Drawing.new, "Image")
+    if not d or not ok or not o then return end
+    if _G.LS_ALL_DRAWINGS then _G.LS_ALL_DRAWINGS[o] = true end
+    o = S.wrapDrawing(o, "Image")
+    local lab = S.imgLabel({ P = {} }, o)
+    pcall(function()
+        o.Position, o.Size, o.Transparency = Vector2.new(0, 0), Vector2.new(1, 1), 0.01
+        o.Data = d
+        o.Visible = true
+    end)
+    local t0, loaded = os.clock(), false
+    while lab and not S.unloaded and os.clock() - t0 < S.IMG_CHECK_MAX do
+        local okL, yes = pcall(function() return lab.Image ~= "" and lab.IsLoaded == true end)
+        if okL and yes then loaded = true break end
+        task.wait(0.1)
+    end
+    pcall(S.drawFree, o)
+    if loaded or S.unloaded or (not lab and not S.Env.drawLayer) then return end
+    S.FX.imgDead, S.FX.no9 = true, true
+    for st in pairs(S.RRAll) do
+        if not st.removed then
+            S.rrFree(st)
+            st.shown = false
+            if not st.queued then st.queued = true S.RRQueue[#S.RRQueue + 1] = st end
+        end
+    end
+end
 function S.rrImgOn() return S.FX.ok and not S.FX.noImgRound and S.FX.solid() ~= nil end
 function S.rrImage(st)
     local ok, o = pcall(Drawing.new, "Image")
@@ -770,6 +1001,7 @@ function S.scaleDrawing(o, t)
             if type(v) == "function" then
                 return function(_, ...)
                     if k == "Remove" or k == "Destroy" then e.removed = true end
+                    if k == "Remove" or k == "Destroy" then return S.drawFree(o) end
                     return v(o, ...)
                 end
             end
@@ -811,7 +1043,12 @@ function S.scaleDrawing(o, t)
 end
 -- screen size in logical px (explicit constructor: Matcha's Vector2 may lack arithmetic operators)
 function S.vpLogical()
-    local v = workspace.CurrentCamera.ViewportSize
+    local cam = workspace.CurrentCamera
+    local v = cam and cam.ViewportSize
+    if v == nil or not (tonumber(v.X) and tonumber(v.Y)) or v.X < 2 or v.Y < 2 then
+        if S.vp then return S.vp end
+        error("viewport not ready")
+    end
     return Vector2.new(v.X / S.K, v.Y / S.K)
 end
 -- pictures are resampled to their exact screen size at load; S.setScale redoes them once the slider settles (0.4 s)
@@ -1249,7 +1486,7 @@ function S.hdrW(o)
             m = Drawing.new("Text")
             m.Visible = false
             S.mtwProbe = m
-            table.insert(S.onUnloadList, function() pcall(function() m:Remove() end) end)
+            table.insert(S.onUnloadList, function() pcall(S.drawFree, m) end)
         end
         m.Font, m.Size, m.Text = font, size, text
         return m.TextBounds.X
@@ -1339,7 +1576,7 @@ end
 function S.textWidth(text, size, font)
     size = size or S.FS - 1
     text = tostring(text or "")
-    if S.Env.executor == "Solara" and text ~= "" then return S.glyphSum(text, size, font or S.FontIds[S.Cfg.font] or 0) end
+    if S.Env.guiDraw and text ~= "" then return S.glyphSum(text, size, font or S.FontIds[S.Cfg.font] or 0) end
     return S.textWidthRaw(text, size, font)
 end
 -- Solara reads TextBounds through a slow round trip (~3 ms after each text change; wrapping one description cost ~40 ms
@@ -1472,7 +1709,7 @@ function S.bindCtrlSpace()
     if S.Env.matcha then return end
     pcall(function()
         game:GetService("ContextActionService"):BindActionAtPriority("LegoSenseCtrlSpace", function()
-            if S.Cfg.blockInput and iskeypressed(0x11) then return Enum.ContextActionResult.Sink end
+            if S.Cfg.blockInput and S.isKey(0x11) then return Enum.ContextActionResult.Sink end
             return Enum.ContextActionResult.Pass
         end, false, 100001, Enum.KeyCode.Space)
     end)
@@ -2389,6 +2626,7 @@ S.D = {}
 S.D.winGlow = S.FX.newGlow(28) -- its image is replaced by the window-shaped halo (S.updateWinGlow)
 S.D.main    = S.New("Square", { Filled = true, Color = S.Theme.Bg, Transparency = S.Const.ALPHA_BG, ZIndex = 29, Corner = 8, Visible = true })
 S.D.themeImg   = S.New("Image",  { Transparency = 1, ZIndex = 30, Visible = false, Size = Vector2.new(300, 300) })
+S.imgSwap(S.D.themeImg)
 S.D.topbar  = S.New("Square", { Filled = true, Color = S.Theme.Dark, Transparency = S.Const.ALPHA_BAR, ZIndex = 31, Corner = 8, Visible = true })
 S.D.sidebar = S.New("Square", { Filled = true, Color = S.Theme.Dark, Transparency = S.Const.ALPHA_BAR, ZIndex = 32, Corner = 8, Visible = true })
 S.D.seam    = S.New("Square", { Filled = true, Color = S.Theme.Dark, Transparency = S.Const.ALPHA_BAR, ZIndex = 33, Corner = 0, Visible = true })
@@ -3551,7 +3789,7 @@ end
 -- A rendered Image at the window's exact device size replaces its flat fill.
 -- Size, background tint or corner radius changes trigger a render that yields between rows.
 -- The flat fill stays visible until the first texture is ready.
-function S.glassOn() return S.Cfg.glass ~= false and not S.Cfg.perfMode and S.FX.ok and not S.Env.matcha end
+function S.glassOn() return S.Cfg.glass ~= false and not S.Cfg.perfMode and S.FX.ok and not S.FX.imgDead and not S.Env.matcha end
 -- Dark glass uses Theme.Bg with a top sheen (14%, squared falloff) and fine grain (+/-6 from a fixed 64x64 table).
 -- Alpha is 0.44 plus the sheen, with anti-aliased corners. Per-row calculations are
 -- hoisted, the rounded-corner distance only runs in the corner squares, and it pauses every ~6k pixels.
@@ -3616,7 +3854,7 @@ function S.glassLayout(x, y, w, h)
         if G.img then G.img.Visible = false end
         return
     end
-    if not G.img then G.img = S.New("Image", { Transparency = 1, ZIndex = 29, Visible = false, Size = Vector2.new(1, 1) }) end
+    if not G.img then G.img = S.New("Image", { Transparency = 1, ZIndex = 29, Visible = false, Size = Vector2.new(1, 1) }) S.imgSwap(G.img) end
     G.img.Position, G.img.Size = Vector2.new(x, y), Vector2.new(w, h)
     G.img.Visible = S.Win.visible and G.have == true
     G.img.Transparency = S.Cfg.opacity or 1
@@ -3631,7 +3869,12 @@ function S.glassLayout(x, y, w, h)
         S.perfBootMark("windowGlassTgaStart")
         local data = S.glassRender(W, H, "Dark", S.Theme.Bg, S.devPx(S.CR(8)), alive)
         if data and alive() then
-            G.img.Data, G.have = data, true
+            G.img.Data = data
+            if not G.have and S.Env.guiDraw then
+                repeat task.wait() until not S.imgBusy(G.img) or not alive()
+                if not alive() or not S.imgLoaded(G.img) then return end
+            end
+            G.have = true
             S.Win.dirty = true
         end
         S.perfBootMark("windowGlassTgaEnd")
@@ -3647,6 +3890,7 @@ function S.glassPanel(id, sq, x, y, w, h, a, R)
     if not S.glassOn() then return end
     if not P then
         P = { img = S.New("Image", { Transparency = 0, ZIndex = sq.ZIndex, Visible = false, Size = Vector2.new(1, 1) }) }
+        S.imgSwap(P.img)
         S.GlassP[id] = P
     end
     P.f = S.Blur.frame
@@ -3660,7 +3904,14 @@ function S.glassPanel(id, sq, x, y, w, h, a, R)
             if not alive() then return end
             S.perfBootMark("panelGlassTgaStart")
             local d = S.glassRender(W, H, "Dark", S.Theme.Bg, S.devPx(R), alive)
-            if d and alive() then pcall(function() P.img.Data = d end) P.have = true end
+            if d and alive() then
+                pcall(function() P.img.Data = d end)
+                if not P.have and S.Env.guiDraw then
+                    repeat task.wait() until not S.imgBusy(P.img) or not alive()
+                    if not alive() or not S.imgLoaded(P.img) then return end
+                end
+                P.have = true
+            end
             S.perfBootMark("panelGlassTgaEnd")
         end)
     end
@@ -4097,7 +4348,7 @@ function S.freeObj(o)
     end
     for i = #S.TextObjs, 1, -1 do if S.TextObjs[i] == o then table.remove(S.TextObjs, i) break end end
     S.Bases[o], S.Shapes[o] = nil, nil
-    pcall(function() o:Remove() end)
+    pcall(S.drawFree, o)
 end
 
 function S.playerNames(excludeLocal)
@@ -4934,8 +5185,7 @@ function S.cfgExport()
     S.homeCopy(data, sel and ("Config " .. sel) or "Current settings")
 end
 function S.clipRead()
-    for _, f in ipairs({ "getclipboard", "readclipboard", "get_clipboard", "fromclipboard" }) do
-        local fn = getfenv()[f] or (getgenv and getgenv()[f])
+    for _, fn in ipairs({ getclipboard or false, readclipboard or false, get_clipboard or false, fromclipboard or false }) do
         if type(fn) == "function" then local ok, v = pcall(fn) if ok and type(v) == "string" then return v end end
     end
     return nil
@@ -7351,8 +7601,8 @@ function S.spotRun(res, run)
     end
 end
 function S.spotUpdate(dt)
-    local sp = S.Cfg.spotOn ~= false and iskeypressed(S.Cfg.spotKey or 0x20)
-    local hot = sp and not S.Spot.spWas and iskeypressed(0x11)
+    local sp = S.Cfg.spotOn ~= false and S.isKey(S.Cfg.spotKey or 0x20)
+    local hot = sp and not S.Spot.spWas and S.isKey(0x11)
     S.Spot.spWas = sp
     if hot then
         if S.Spot.open then S.spotClose() else S.spotOpen() end
@@ -7371,7 +7621,7 @@ function S.spotUpdate(dt)
             function() S.Spot.buf = S.Spot.buf:sub(1, -2) S.spotSetResults() S.Spot.blinkT = 0 end,
             function() enter = true end
         )
-        if enter then S.spotRun(S.Spot.results[S.Spot.sel], iskeypressed(0x10)) return end
+        if enter then S.spotRun(S.Spot.results[S.Spot.sel], S.isKey(0x10)) return end
     end
 
     local okV, vp = pcall(function() return S.vpLogical() end)
@@ -7515,24 +7765,24 @@ function S.spotUpdate(dt)
 
     if S.Spot.open and S.In.pressed then
         S.In.pressed = false -- clicks never fall through to the menu while Spotlight is up
-        if clicked then S.spotRun(clicked, iskeypressed(0x10))
+        if clicked then S.spotRun(clicked, S.isKey(0x10))
         elseif not S.inRect(S.In.x, S.In.y, x, y, W, H) then S.spotClose() end
     end
 end
 
 -- ========== typing ==========
 function S.edgeKey(vk)
-    local down = iskeypressed(vk)
+    local down = S.isKey(vk)
     local was = S.keyStates[vk]
     S.keyStates[vk] = down
     return down and not was
 end
 
 function S.pollTyping(applyChar, applyBksp, applyDone)
-    local shift = iskeypressed(0x10)
+    local shift = S.isKey(0x10)
     -- Backspace repeats while held: 0.4 s delay, then every 35 ms
     if S.edgeKey(0x08) then applyBksp() S.bkspT = os.clock() + 0.4
-    elseif S.bkspT and iskeypressed(0x08) and os.clock() >= S.bkspT then applyBksp() S.bkspT = os.clock() + 0.035 end
+    elseif S.bkspT and S.isKey(0x08) and os.clock() >= S.bkspT then applyBksp() S.bkspT = os.clock() + 0.035 end
     if S.edgeKey(0x0D) or S.edgeKey(0x1B) then applyDone() return end
     if S.edgeKey(0x20) then applyChar(" ") end
     for vk = 0x30, 0x39 do
@@ -7837,7 +8087,7 @@ function S.updateKeybindOverlay(dt)
     local rows, sig, on = {}, {}, 0
     for _, r in ipairs(S.KeybindRows) do
         if r.vk and r.vk ~= 0 then
-            local held = (r.vk == -2) and ismouse2pressed() or (r.vk > 0 and iskeypressed(r.vk))
+            local held = S.vkHeld(r.vk)
             -- a bind with a Mode is "on" by its state (toggled / held / always); a plain bind while its key is down
             local active = held
             if r.mode then active = r.keyState == true end
@@ -7952,13 +8202,15 @@ function S.perfEnv()
     pcall(function() local n, v = identifyexecutor() e.executor = tostring(n) .. (v and (" " .. tostring(v)) or "") end)
     pcall(function() e.quality = tostring(UserSettings():GetService("UserGameSettings").SavedQualityLevel) end)
     pcall(function() local v = workspace.CurrentCamera.ViewportSize e.screen = math.floor(v.X) .. "x" .. math.floor(v.Y) end)
+    pcall(function() e.mouseOff = S.MouseOff.how .. " " .. math.floor(S.MouseOff.x + 0.5) .. "," .. math.floor(S.MouseOff.y + 0.5) end)
+    pcall(function() e.nativeInput = S.Env.input == true end)
     pcall(function() e.memMB = math.floor(game:GetService("Stats"):GetTotalMemoryUsageMb()) end)
     local cpu, gpu = S.perfStats()
     if cpu then e.cpuMs = math.floor(cpu * 10) / 10 end
     if gpu then e.gpuMs = math.floor(gpu * 10) / 10 end
     pcall(function() e.players = #game:GetService("Players"):GetPlayers() end)
     pcall(function()
-        local getter = getfenv().getfpscap
+        local getter = getfpscap
         if type(getter) ~= "function" then return end
         local cap = getter()
         if type(cap) == "number" and cap >= 0 and cap < math.huge then e.fpsCap = cap end
@@ -8076,7 +8328,7 @@ function S.perfSender()
     local P = S.Perf
     if type(P.sender) == "function" then P.senderStatus = "ready" return P.sender end
     if P.senderStatus == "timeout" or P.senderStatus == "failed" then return nil end
-    local env = (type(getgenv) == "function" and getgenv()) or getfenv()
+    local env = (type(getgenv) == "function" and getgenv()) or _G
     local registered = rawget(env, "__LEGOSENSE_UI_TELEMETRY_SEND")
     if type(registered) == "function" then P.sender, P.senderStatus = registered, "ready" return registered end
     if P.senderLoading then return nil end
@@ -8285,7 +8537,7 @@ end
 -- Matcha keeps the estimate its layout was tuned with.
 function S.TW(o, cw)
     local e = S.ScaleLogical[o]
-    if (e and (e.pending.Text ~= nil or e.pending.Size ~= nil or e.pending.Font ~= nil)) or S.Env.executor == "Solara" then
+    if (e and (e.pending.Text ~= nil or e.pending.Size ~= nil or e.pending.Font ~= nil)) or S.Env.guiDraw then
         return S.textWidth(o.Text or "", tonumber(o.Size) or S.FS, o.Font)
     end
     local ok, tb = false, nil
@@ -8305,9 +8557,9 @@ function S.fireRow(row)
     if row.flag then S.markChanged() end
 end
 function S.vkHeld(vk)
-    if vk == 0x01 then return ismouse1pressed() end
-    if vk == -2 or vk == 0x02 then return ismouse2pressed() end
-    return vk and vk > 0 and iskeypressed(vk) or false
+    if vk == 0x01 then return S.isM1() end
+    if vk == -2 or vk == 0x02 then return S.isM2() end
+    return S.isKey(vk)
 end
 -- keybinds with a Mode: Toggle flips on each press, Hold is on while held, Always stays on.
 -- A linked Toggle row follows the state (and clicking that toggle feeds back into Toggle mode).
@@ -8353,8 +8605,10 @@ end
 function S.clipObj(o, top, bot, mul)
     S.drawClip(o, top, bot)
     if not o or not o.Visible then return end
-    mul = mul or 1
+    if o.Position == nil then return end
     local s = S.Shapes[o]
+    if (s == "Square" or s == "Image") and o.Size == nil then return end
+    mul = mul or 1
     local c = (s == "Image") and S.Crop[o]
     if c then
         local p, sz = o.Position, o.Size
@@ -9173,6 +9427,88 @@ function S.introUpdate(dt)
     end
 end
 
+S.MouseOff = { x = 0, y = 0, how = "none" }
+S.CAL_POS, S.CAL_SIZE, S.CAL_SIZE2 = Vector2.new(311, 211), Vector2.new(97, 53), Vector2.new(89, 61)
+function S.sizeIs(g, size)
+    local hit = false
+    pcall(function()
+        local a = g.AbsoluteSize
+        hit = math.abs(a.X - size.X) < 0.5 and math.abs(a.Y - size.Y) < 0.5
+    end)
+    return hit
+end
+function S.drawingBacking(size)
+    local roots, out = S.drawRoots(), {}
+    if not S.Env.drawLayer then pcall(function() roots[#roots + 1] = S.LocalPlayer:FindFirstChildOfClass("PlayerGui") end) end
+    local seen = {}
+    for _, root in ipairs(roots) do
+        local ok, list = pcall(root.GetDescendants, root)
+        if ok then
+            for _, g in ipairs(list) do
+                if not seen[g] then
+                    seen[g] = true
+                    local okA, isGui = pcall(g.IsA, g, "GuiObject")
+                    if okA and isGui and S.sizeIs(g, size) then out[#out + 1] = g end
+                end
+            end
+        end
+    end
+    return out
+end
+function S.calibrateMouse()
+    if S.Env.matcha or not S.Env.drawing or S.calBusy or S.MouseOff.how == "native" then return end
+    S.calBusy = true
+    local probe
+    pcall(function()
+        probe = Drawing.new("Square")
+        if _G.LS_ALL_DRAWINGS then _G.LS_ALL_DRAWINGS[probe] = true end
+        probe.Filled, probe.Transparency = true, 0
+        probe.Size, probe.Position = S.CAL_SIZE, S.CAL_POS
+        probe.Visible = true
+    end)
+    if probe then
+        task.wait(0.1)
+        local found = S.drawingBacking(S.CAL_SIZE)
+        local g
+        if #found > 0 then
+            pcall(function() probe.Size = S.CAL_SIZE2 end)
+            task.wait(0.1)
+            for _, c in ipairs(found) do
+                if S.sizeIs(c, S.CAL_SIZE2) then g = c break end
+            end
+        end
+        pcall(S.drawFree, probe)
+        if g then
+            pcall(function()
+                local layer = g:FindFirstAncestorWhichIsA("LayerCollector")
+                local inset = Vector2.new(0, 0)
+                local vp = workspace.CurrentCamera.ViewportSize
+                if layer and layer:IsA("ScreenGui") and vp.Y - layer.AbsoluteSize.Y > 0.5 then
+                    inset = game:GetService("GuiService"):GetGuiInset()
+                end
+                local ap = g.AbsolutePosition
+                S.MouseOff.x = ap.X + inset.X - S.CAL_POS.X
+                S.MouseOff.y = ap.Y + inset.Y - S.CAL_POS.Y
+                S.MouseOff.how = "gui"
+            end)
+        elseif S.MouseOff.how == "none" then
+            S.MouseOff.how = "native"
+        end
+    end
+    S.calBusy = false
+end
+function S.calibrateSoon()
+    if S.Env.matcha or S.MouseOff.how == "native" then return end
+    S.calGen = (S.calGen or 0) + 1
+    local gen = S.calGen
+    task.delay(0.5, function()
+        if gen == S.calGen and not S.unloaded then
+            if S.fixIdentity then S.fixIdentity() end
+            S.calibrateMouse()
+        end
+    end)
+end
+
 function S.frame()
     local now = os.clock()
     local frameDelta = math.min(now - S.lastClock, 0.1)
@@ -9184,14 +9520,14 @@ function S.frame()
     S.frameDt = dt
     S.runT = S.runT + dt
 
-    if S.UIS then local p = S.UIS:GetMouseLocation() S.In.x, S.In.y = p.X / S.K, p.Y / S.K
+    if S.UIS then local p = S.UIS:GetMouseLocation() S.In.x, S.In.y = (p.X - S.MouseOff.x) / S.K, (p.Y - S.MouseOff.y) / S.K
     elseif S.mouse then S.In.x, S.In.y = S.mouse.X / S.K, S.mouse.Y / S.K end
     S.In.wasDown = S.In.down
-    S.In.down = ismouse1pressed()
+    S.In.down = S.isM1()
     if #S.KeyRows > 0 then S.pollKeyRows() end
     S.In.pressed = S.In.down and not S.In.wasDown
     S.In.released = (not S.In.down) and S.In.wasDown
-    do local d2 = ismouse2pressed() S.In.rpressed = d2 and not S.In.down2 S.In.down2 = d2 end
+    do local d2 = S.isM2() S.In.rpressed = d2 and not S.In.down2 S.In.down2 = d2 end
     if S.ctxUpdate(dt) then S.In.pressed = false end
     if S.In.rpressed and not S.Ctx.open then S.ctxFromRow() end
     S.perfSection("overlays")
@@ -9211,7 +9547,10 @@ function S.frame()
 
     local okVp, vp = pcall(function() return S.vpLogical() end)
     S.vpChanged = okVp and vp ~= nil and (not S.vp or vp.X ~= S.vp.X or vp.Y ~= S.vp.Y)
-    if S.vpChanged then S.vp = vp end
+    if S.vpChanged then
+        S.vp = vp
+        S.calibrateSoon()
+    end
     -- window: never bigger than the screen minus the edge gap, never past it (covers drags, resizes, loaded configs, screen changes)
     if S.vp then
         local m = S.Const.EDGE
@@ -9225,7 +9564,7 @@ function S.frame()
     end
 
     if UI.created and not S.Intro and not S.Capture.row and not S.Focus.row and not S.Pick.hexFocus and not S.Drop.open and not S.Search.active then
-        local k = iskeypressed(S.Cfg.menuKey)
+        local k = S.isKey(S.Cfg.menuKey)
         if k and not S.keyWas then S.setVisible(not S.Win.visible) end
         S.keyWas = k
     end
@@ -9302,7 +9641,7 @@ function S.frame()
     end
 
     if S.Capture.row then
-        if ismouse2pressed() then
+        if S.isM2() then
             S.Capture.row.vk = -2
             if S.Capture.row.onChange then pcall(S.Capture.row.onChange, -2) end
             if S.Capture.row.flag then S.markChanged() end
@@ -9943,6 +10282,7 @@ end)
 bootSample = nil
 
 S.bindCtrlSpace()
+task.spawn(S.FX.imgCheck)
 if not S.Env.matcha then
     pcall(function()
         S.RunService:BindToRenderStep("LSBlur", Enum.RenderPriority.Last.Value, function(dt)
@@ -9979,7 +10319,7 @@ function UI.Unload()
     for _, c in ipairs(UI.WheelConns) do pcall(function() c:Disconnect() end) end
     if S.FrameConn then pcall(function() S.FrameConn:Disconnect() end) end
     if S.Cfg.autoSave then pcall(S.saveSettings) end
-    for _, o in ipairs(UI.Objects) do local e = S.ScaleLogical[o] pcall(function() (e and e.o or o):Remove() end) end
+    for _, o in ipairs(UI.Objects) do local e = S.ScaleLogical[o] pcall(S.drawFree, (e and e.o or o)) end
     S.Perf.freed = S.Perf.freed + #UI.Objects
     UI.Objects = {}
     S.setGameInput(true)
@@ -10363,7 +10703,7 @@ end
 function S.ctxUpdate(dt)
     local C = S.Ctx
     if not C.open then return false end
-    if not S.Win.visible or iskeypressed(0x1B) then S.ctxClose() return false end
+    if not S.Win.visible or S.isKey(0x1B) then S.ctxClose() return false end
     C.k = S.animOn() and math.min(1, C.k + dt / 0.12) or 1
     local k = C.k * C.k * (3 - 2 * C.k)
     local op = S.Cfg.opacity * k
