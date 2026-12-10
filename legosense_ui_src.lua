@@ -157,6 +157,8 @@ do
         env.drawLayer = okL and layer or nil
     end
     env.guiDraw = env.drawing and not native and (env.executor == "Solara" or env.drawLayer ~= nil)
+    env.noTint = env.drawing and not native and not env.guiDraw
+    env.dataLate = env.drawing and exeLow == "lynx"
 
     _G.FALUI_ENV = env
 end
@@ -203,7 +205,7 @@ S.IMG_SWAP = 0.3
 function S.wrapDrawing(o, t)
     local bad = S.BadProps[t]
     if not bad then bad = {} S.BadProps[t] = bad end
-    local W = { o = o, gen = 0, P = (t == "Image" and S.Env.guiDraw) and {} or nil }
+    local W = { o = o, gen = 0, P = (t == "Image" and S.Env.guiDraw) and {} or nil, T = t == "Image" and S.Env.noTint == true }
     local p = setmetatable({}, {
         __index = function(_, k)
             local cur = W.o
@@ -223,6 +225,16 @@ function S.wrapDrawing(o, t)
         end,
         __newindex = function(_, k, v)
             if bad[k] then return end
+            if W.T and (k == "Data" or k == "Color") then
+                if k == "Data" then
+                    if type(v) ~= "string" or W.src == v then return end
+                    W.src = v
+                else
+                    W.tint = v
+                    if not W.white then W.white = true pcall(function() W.o.Color = Color3.new(1, 1, 1) end) end
+                end
+                return S.tintApply(W)
+            end
             -- Solara saves each Image.Data as {hash}.png and deletes it after loading; the same picture set again while
             -- that delete is pending logs "Access is denied" / "BLOCKED file path" to the game console. A unique tail
             -- (ignored by the decoders) keeps every file name new.
@@ -242,6 +254,7 @@ function S.wrapDrawing(o, t)
             end
             -- Never blacklist a core property. A write can fail because an object was just removed, and blacklisting
             -- Visible would then hide every Text and Image object.
+            if k == "Data" and t == "Image" and S.Env.dataLate then S.dataWrite(W, v) return end
             if pcall(function() W.o[k] = v end) then
                 if W.P and k ~= "Data" then W.P[k] = v end
             elseif not S.CoreProps[k] then bad[k] = true end
@@ -249,6 +262,140 @@ function S.wrapDrawing(o, t)
     })
     S.WrapState[p] = W
     return p
+end
+S.Tint = { cache = {}, bytes = 0 }
+function S.tintKey(c)
+    if not c then return 0xFFFFFF end
+    return math.floor(c.R * 255 + 0.5) * 65536 + math.floor(c.G * 255 + 0.5) * 256 + math.floor(c.B * 255 + 0.5)
+end
+S.DataQ = {}
+function S.dataWrite(W, d)
+    if not S.Env.dataLate then return pcall(function() W.o.Data = d end) end
+    if W.dq == nil then S.DataQ[#S.DataQ + 1] = W end
+    W.dq = d
+    return true
+end
+if S.Env.dataLate then
+    pcall(function()
+        S.DataConn = game:GetService("RunService").Heartbeat:Connect(function()
+            local Q = S.DataQ
+            if #Q == 0 then return end
+            S.DataQ = {}
+            for _, W in ipairs(Q) do
+                local d = W.dq
+                W.dq = nil
+                pcall(function() W.o.Data = d end)
+            end
+        end)
+    end)
+end
+function S.tintWrite(W, d)
+    if W.out == d then return end
+    if S.dataWrite(W, d) then W.out = d end
+end
+function S.tintBake(dec, key, async)
+    local r, g, b = bit32.rshift(key, 16), bit32.band(bit32.rshift(key, 8), 255), bit32.band(key, 255)
+    local n = dec.w * dec.h * 4
+    local src, px = dec.px, buffer.create(n)
+    for i = 0, n - 4, 4 do
+        local v = buffer.readu32(src, i)
+        buffer.writeu32(px, i, bit32.bor(
+            (bit32.band(v, 255) * b + 127) // 255,
+            bit32.lshift((bit32.band(bit32.rshift(v, 8), 255) * g + 127) // 255, 8),
+            bit32.lshift((bit32.band(bit32.rshift(v, 16), 255) * r + 127) // 255, 16),
+            bit32.band(v, 0xFF000000)))
+        if async and i % 32768 == 0 then S.budget() end
+    end
+    return S.FX.tga(dec.w, dec.h, px)
+end
+function S.tintPer(src)
+    local T = S.Tint
+    local per = T.cache[src]
+    if not per then
+        if T.bytes > 3e7 then T.cache, T.bytes = {}, 0 end
+        per = {}
+        T.cache[src] = per
+    end
+    return per
+end
+function S.tintApply(W)
+    local src = W.src
+    if not src then return end
+    local key = S.tintKey(W.tint)
+    if key == 0xFFFFFF then return S.tintWrite(W, src) end
+    local per = S.Tint.cache[src]
+    local hit = (per and per[key]) or (W.bigSrc == src and W.bigKey == key and W.big)
+    if hit then return S.tintWrite(W, hit) end
+    if #src <= 70000 and S.pngDecode and not (per and per.dec ~= nil) then
+        per = S.tintPer(src)
+        S.noYield = true
+        local okD, dec = pcall(function()
+            if src:sub(2, 4) == "PNG" then return S.pngDecode(src) end
+            if src:sub(1, 3) == "GIF" then return nil end
+            return S.tgaDecode(src)
+        end)
+        S.noYield = false
+        if okD and dec then
+            per.dec = dec
+            S.Tint.bytes = S.Tint.bytes + dec.w * dec.h * 4
+        elseif src:sub(1, 3) ~= "GIF" then
+            per.dec = false
+        end
+    end
+    if per and per.dec == false then return S.tintWrite(W, src) end
+    if per and per.dec and per.dec.w * per.dec.h <= 16384 then
+        local out = S.tintBake(per.dec, key)
+        per[key] = out
+        S.Tint.bytes = S.Tint.bytes + #out
+        return S.tintWrite(W, out)
+    end
+    if W.tintBusy then return end
+    W.tintBusy = true
+    task.spawn(function()
+        pcall(S.tintWork, W)
+        W.tintBusy = false
+    end)
+end
+function S.tintWork(W)
+    local dead = _G.LS_DEAD_DRAWINGS
+    local function alive() return not S.unloaded and not (dead and dead[W.o]) end
+    while alive() do
+        while alive() and (not S.pngDecode or os.clock() < (W.tintNext or 0)) do task.wait() end
+        if not alive() then return end
+        local src, key = W.src, S.tintKey(W.tint)
+        local out = src
+        if key ~= 0xFFFFFF then
+            local per = S.tintPer(src)
+            if per.dec == nil then
+                local dec
+                if src:sub(2, 4) == "PNG" then dec = S.pngDecode(src, alive)
+                elseif src:sub(1, 3) == "GIF" then dec = S.gifDecode(src, alive)
+                else dec = S.tgaDecode(src) end
+                if not alive() then return end
+                per.dec = dec or false
+                if dec then S.Tint.bytes = S.Tint.bytes + dec.w * dec.h * 4 end
+            end
+            local dec = per.dec
+            if dec then
+                out = per[key]
+                if not out then
+                    out = S.tintBake(dec, key, true)
+                    if dec.w * dec.h <= 16384 then
+                        per[key] = out
+                        S.Tint.bytes = S.Tint.bytes + #out
+                    else
+                        W.big, W.bigSrc, W.bigKey = out, src, key
+                        W.tintNext = os.clock() + 0.25
+                    end
+                end
+            end
+        end
+        if not alive() then return end
+        if W.src == src and S.tintKey(W.tint) == key then
+            S.tintWrite(W, out)
+            return
+        end
+    end
 end
 function S.wrapCancel(W)
     if not W.pending then return end
@@ -670,7 +817,7 @@ end
 -- in Lua and tinted with Image.Color. Needs buffer + bit32; S.FX.ok is false where they're missing (then every
 -- effect that needs an image is skipped and the old drawing path is used).
 -- Solara takes an Image's Rounding write but ignores it (reads back nil): its rounded fills use the strip fallback.
-S.FX = { cache = {}, noImgRound = S.Env.guiDraw == true }
+S.FX = { cache = {}, noImgRound = S.Env.guiDraw == true or S.Env.noTint == true }
 function S.FX.imgRoundIgnored()
     local name = string.lower(tostring(S.Env.executor or ""))
     if S.Env.matcha or not S.Env.drawing or name:find("potassium", 1, true) then return false end
@@ -871,6 +1018,7 @@ if not S.Env.matcha then
     end)
 end
 function S.budget()
+    if S.noYield then return false end
     local now = os.clock()
     if S.bFrame ~= S.frameNo then S.bFrame, S.bStart = S.frameNo, now end
     if now - S.bStart > 0.0015 and coroutine.isyieldable() then -- 1.5 ms: leaves room under 8.3 ms (120 fps) even during the intro
@@ -890,6 +1038,16 @@ end
 -- UI scale: the whole library lays out in logical px; this layer multiplies geometry by S.K on write
 -- and hands the logical value back on read. Mouse and viewport are divided by S.K where they are read.
 S.K = 1.15
+S.BASE_SCALE = 115
+pcall(function()
+    local U = game:GetService("UserInputService")
+    S.Mobile = U.TouchEnabled == true and U.KeyboardEnabled ~= true
+    if S.Mobile then
+        local v = workspace.CurrentCamera.ViewportSize
+        S.BASE_SCALE = math.floor(math.max(60, math.min(100, math.min(v.X, v.Y) / 5.2)) + 0.5)
+        S.K = S.BASE_SCALE / 100
+    end
+end)
 S.SCALED = { Position = true, Size = true, From = true, To = true, PointA = true, PointB = true, PointC = true, Radius = true, Corner = true, Rounding = true }
 S.ScaleLogical = setmetatable({}, { __mode = "k" })
 -- Drawing renders independently of Luau. Keep intermediate layout/control writes private until
@@ -1063,7 +1221,7 @@ function S.rescaleSoon()
     end)
 end
 function S.setScale(pct)
-    S.K = math.max(0.75, math.min(1.6, (tonumber(pct) or 115) / 100))
+    S.K = math.max(S.Mobile and 0.6 or 0.75, math.min(1.6, (tonumber(pct) or S.BASE_SCALE) / 100))
     for _, e in pairs(S.ScaleLogical) do
         for k, v in pairs(e.l) do pcall(S.applyScaled, e.o, e.t, k, v, e.l) end
     end
@@ -1346,10 +1504,10 @@ S.Const.GRAD_SEGS = 6
 S.Cfg = {
     animations = true, hoverFx = true, opacity = 1.0, intro = true, winGlow = false, tabGlow = "Bar",
     rainbow = false, rainbowSpeed = 100,
-    checkbox = false, collapseSidebar = false, sidebarMode = "Auto", inlineDropdowns = false, blockInput = true,
+    checkbox = false, collapseSidebar = false, sidebarMode = S.Mobile and "Expanded" or "Auto", inlineDropdowns = false, blockInput = true,
     tabLayout = "Sidebar", search = "Bar", font = "UI",
     notifyTime = 5, menuKey = 0x24, keybindOverlay = false,
-    bgFx = "Off", border = 0, frost = 0, cornerRadius = 100, uiScale = 115,
+    bgFx = "Off", border = 0, frost = 0, cornerRadius = 100, uiScale = S.BASE_SCALE,
     perfMode = false, preset = "Mono",
     autoSave = true, autoLoad = "none", fxColor = S.BaseC1,
     -- customisation (Settings > Theme / Effects / Interface / Overlays)
@@ -2658,15 +2816,21 @@ S.Bub = { r = 22,
     ring = S.New("Circle", { Filled = false, Radius = 22, NumSides = 40, Thickness = 2, Color = S.Theme.C1, Transparency = 1, ZIndex = 91, Visible = false }),
     dot = S.New("Circle", { Filled = true, Radius = 5, NumSides = 24, Color = S.Theme.C1, Transparency = 1, ZIndex = 92, Visible = false }) }
 pcall(function() S.Bub.touch = game:GetService("UserInputService").TouchEnabled == true end)
+function S.hideBubble()
+    local b = S.Bub
+    b.on = false b.bg.Visible = false b.ring.Visible = false b.dot.Visible = false
+    if b.img then b.img.Visible = false end
+end
 function S.updateBubble()
     local b = S.Bub
-    if not (b.touch and UI.created and S.vp and not S.Win.visible and not S.Intro) then
-        if b.on then b.on = false b.bg.Visible = false b.ring.Visible = false b.dot.Visible = false end
+    if S.Win.visible then b.want = nil end
+    if not ((b.touch or b.want) and UI.created and S.vp and not S.Win.visible and not S.Intro) then
+        if b.on then S.hideBubble() end
         b.drag = nil
         return
     end
     local r = b.r
-    b.x, b.y = b.x or (S.vp.X - 70), b.y or 150
+    b.x, b.y = b.x or (S.vp.X / 2), b.y or 54
     if S.In.pressed and (S.In.x - b.x) ^ 2 + (S.In.y - b.y) ^ 2 <= (r + 8) ^ 2 then
         b.drag = { ox = b.x - S.In.x, oy = b.y - S.In.y, sx = S.In.x, sy = S.In.y }
     end
@@ -2677,7 +2841,7 @@ function S.updateBubble()
         if not S.In.down then
             b.drag = nil
             if not d.moved then
-                b.on = false b.bg.Visible = false b.ring.Visible = false b.dot.Visible = false
+                S.hideBubble()
                 S.setVisible(true)
                 return
             end
@@ -2688,7 +2852,20 @@ function S.updateBubble()
     local pos = Vector2.new(b.x, b.y)
     b.bg.Position, b.ring.Position, b.dot.Position = pos, pos, pos
     b.bg.Color, b.ring.Color, b.dot.Color = S.Theme.Panel, S.Theme.C1, S.Theme.C1
-    b.on = true b.bg.Visible = true b.ring.Visible = true b.dot.Visible = true
+    local logo = UI.logoLoaded and S.logoShown
+    if logo and b.logo ~= logo then
+        b.img = b.img or S.New("Image", { Transparency = 1, ZIndex = 92, Visible = false, Size = Vector2.new(28, 28) })
+        b.logo = logo
+        pcall(function() b.img.Data = logo end)
+    end
+    if b.img then
+        local f = S.logoFit or { 32, 32 }
+        local iw, ih = f[1] * 0.875, f[2] * 0.875
+        b.img.Size = Vector2.new(iw, ih)
+        b.img.Position = Vector2.new(b.x - iw / 2, b.y - ih / 2)
+        b.img.Visible = logo and true or false
+    end
+    b.on = true b.bg.Visible = true b.ring.Visible = true b.dot.Visible = not logo
 end
 -- resize grip: a short arc hugging the window's bottom-right corner; dim until hovered / dragged (S.updateGrip)
 S.Const.GRIP_SEGS = 7
@@ -3045,6 +3222,7 @@ function S.startAssets()
                 local fit = S.imgFit(data, S.devPx(S.logoFit[1]), S.devPx(S.logoFit[2]))
                 if fit then data = fit.data end
             end
+            S.logoShown = data
             pcall(function() S.D.logoImg.Data = data end) UI.logoLoaded = true S.Win.dirty = true
             S.perfBootMark("logoTgaEnd")
             if not S.logoRescale then
@@ -4976,7 +5154,7 @@ S.THEME_KEYS = { "Dark", "Bg", "Panel", "PanelHov", "Control", "Track", "Header"
 --   "script" -> LegoSense/<script>/settings.json and its configs: the script's own flags + per-script UI state
 -- S.UIFlags = every flag that exists when the Settings page is built (script tabs come later).
 S.UIFlags = {}
-S.UI_PATH = S.ROOT .. "/ui.json"
+S.UI_PATH = S.ROOT .. (S.Mobile and "/ui_mobile.json" or "/ui.json")
 function S.snapshot(scope)
     scope = scope or "script"
     local ui = scope == "ui"
@@ -5551,7 +5729,7 @@ do
     if rFont.value ~= S.Cfg.font then S.applyRow(rFont, S.Cfg.font) end -- saved value applied during creation
     S.addSlider(sStyle, "Corner radius", 0, 200, 100, " %", "cornerRadius", function(v) S.Cfg.cornerRadius = v S.Win.dirty = true S.markChanged() end)
     S.addSlider(sStyle, "Menu opacity", 30, 100, 100, " %", "opacity", function(v) S.setOpacity(v / 100) S.markChanged() end)
-    S.addSlider(sStyle, "UI scale", 75, 160, 115, " %", "uiScale", function(v) S.Cfg.uiScale = v S.setScale(v) S.markChanged() end)
+    S.addSlider(sStyle, "UI scale", S.Mobile and 60 or 75, 160, S.BASE_SCALE, " %", "uiScale", function(v) S.Cfg.uiScale = v S.setScale(v) S.markChanged() end)
     S.addToggle(sStyle, "Checkbox style", false, "checkbox", function(v) S.Cfg.checkbox = v S.Win.dirty = true S.markChanged() end).tip = "Square checkboxes instead of pills"
 
     local sThemeImg = S.addSection(S.SETTINGS_TAB, "THEME IMAGE", "right")
@@ -5647,7 +5825,7 @@ do
     sSidebar.psub = "Interface"
     -- Auto = opens on hover, Expanded = always open, Collapsed = icons only. The pin beside the sidebar title flips Auto <-> Expanded.
     -- S.Cfg.collapseSidebar stays as the derived "never opens" flag (gear placement reads it); old configs with it on load as Collapsed (S.loadSnapshot)
-    S.addDropdown(sSidebar, "Sidebar", { "Auto", "Expanded", "Collapsed" }, "Auto", "sidebarMode", function(v)
+    S.addDropdown(sSidebar, "Sidebar", { "Auto", "Expanded", "Collapsed" }, S.Mobile and "Expanded" or "Auto", "sidebarMode", function(v)
         S.Cfg.sidebarMode = v
         S.Cfg.collapseSidebar = (v == "Collapsed")
         S.Win.dirty = true
@@ -9910,6 +10088,7 @@ function S.frame()
                 UI.Unload()
                 return
             elseif S.inRect(S.In.x, S.In.y, x + w - 48, y + 4, 24, 26) then
+                S.Bub.want = true
                 S.setVisible(false)
                 return
             elseif S.inRect(S.In.x, S.In.y, x + w - 24, y + h - 24, 26, 26) then
@@ -10360,7 +10539,7 @@ function UI.Unload()
     pcall(function() game:GetService("ContextActionService"):UnbindAction("LegoSenseCtrlSpace") end)
     pcall(S.Blur.clear, true)
     for _, c in ipairs(UI.WheelConns) do pcall(function() c:Disconnect() end) end
-    if S.FrameConn then pcall(function() S.FrameConn:Disconnect() end) end
+    if S.FrameConn then pcall(function() S.FrameConn:Disconnect() end) end if S.DataConn then pcall(function() S.DataConn:Disconnect() end) end
     if S.Cfg.autoSave then pcall(S.saveSettings) end
     for _, o in ipairs(UI.Objects) do local e = S.ScaleLogical[o] pcall(S.drawFree, (e and e.o or o)) end
     S.Perf.freed = S.Perf.freed + #UI.Objects
