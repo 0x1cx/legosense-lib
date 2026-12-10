@@ -2652,6 +2652,44 @@ S.D.searchIco = S.New("Image", { Transparency = 1, ZIndex = 33, Visible = false,
 S.D.pencil = S.New("Image", { Transparency = 1, ZIndex = 33, Visible = false, Size = Vector2.new(14, 14), Color = S.Theme.Dim })
 S.D.layReset = S.New("Text", { Text = "Reset", Color = S.Theme.Dim, Transparency = 1, ZIndex = 33, Font = 0, Size = S.FS - 1, Visible = false })
 S.D.close   = S.New("Text",   { Text = "x", Color = S.Theme.Dim, Transparency = 1, ZIndex = 33, Font = 0, Size = 15, Visible = true })
+S.D.min     = S.New("Text",   { Text = "-", Color = S.Theme.Dim, Transparency = 1, ZIndex = 33, Font = 0, Size = 15, Visible = true })
+S.Bub = { r = 22,
+    bg = S.New("Circle", { Filled = true, Radius = 22, NumSides = 40, Color = S.Theme.Panel, Transparency = 0.9, ZIndex = 90, Visible = false }),
+    ring = S.New("Circle", { Filled = false, Radius = 22, NumSides = 40, Thickness = 2, Color = S.Theme.C1, Transparency = 1, ZIndex = 91, Visible = false }),
+    dot = S.New("Circle", { Filled = true, Radius = 5, NumSides = 24, Color = S.Theme.C1, Transparency = 1, ZIndex = 92, Visible = false }) }
+pcall(function() S.Bub.touch = game:GetService("UserInputService").TouchEnabled == true end)
+function S.updateBubble()
+    local b = S.Bub
+    if not (b.touch and UI.created and S.vp and not S.Win.visible and not S.Intro) then
+        if b.on then b.on = false b.bg.Visible = false b.ring.Visible = false b.dot.Visible = false end
+        b.drag = nil
+        return
+    end
+    local r = b.r
+    b.x, b.y = b.x or (S.vp.X - 70), b.y or 150
+    if S.In.pressed and (S.In.x - b.x) ^ 2 + (S.In.y - b.y) ^ 2 <= (r + 8) ^ 2 then
+        b.drag = { ox = b.x - S.In.x, oy = b.y - S.In.y, sx = S.In.x, sy = S.In.y }
+    end
+    local d = b.drag
+    if d then
+        if math.abs(S.In.x - d.sx) + math.abs(S.In.y - d.sy) > 10 then d.moved = true end
+        if d.moved then b.x, b.y = S.In.x + d.ox, S.In.y + d.oy end
+        if not S.In.down then
+            b.drag = nil
+            if not d.moved then
+                b.on = false b.bg.Visible = false b.ring.Visible = false b.dot.Visible = false
+                S.setVisible(true)
+                return
+            end
+        end
+    end
+    b.x = math.max(r, math.min(b.x, S.vp.X - r))
+    b.y = math.max(r, math.min(b.y, S.vp.Y - r))
+    local pos = Vector2.new(b.x, b.y)
+    b.bg.Position, b.ring.Position, b.dot.Position = pos, pos, pos
+    b.bg.Color, b.ring.Color, b.dot.Color = S.Theme.Panel, S.Theme.C1, S.Theme.C1
+    b.on = true b.bg.Visible = true b.ring.Visible = true b.dot.Visible = true
+end
 -- resize grip: a short arc hugging the window's bottom-right corner; dim until hovered / dragged (S.updateGrip)
 S.Const.GRIP_SEGS = 7
 S.gripT = 0
@@ -5859,7 +5897,7 @@ function S.relayoutRaw()
     S.D.searchIco.Visible = S.D.search.Visible
     S.D.searchGlow.Visible = S.D.search.Visible and S.glowsOn()
     if searchW > 40 then
-        local sX = x + w - 36 - searchW
+        local sX = x + w - 58 - searchW
         S.D.search.Position = Vector2.new(sX, y + 8)
         S.D.search.Size = Vector2.new(searchW, 20)
         S.D.search.Corner = S.CR(8)
@@ -5889,7 +5927,7 @@ function S.relayoutRaw()
         if S.Search.active then S.closeSearch() end
     end
     -- layout editor: pencil just left of the search bar (or where the bar would end), "Reset" left of it while editing
-    local pX = ((searchW > 40) and (x + w - 36 - searchW) or (x + w - 36)) - 22
+    local pX = ((searchW > 40) and (x + w - 58 - searchW) or (x + w - 58)) - 22
     S.D.pencil.Visible = S.Win.visible
     S.D.pencil.Position = Vector2.new(pX, y + 11)
     S.D.pencil.Color = S.LayoutEdit and S.Theme.C1 or S.Theme.Dim
@@ -5897,13 +5935,14 @@ function S.relayoutRaw()
     S.D.layReset.Visible = S.Win.visible and S.LayoutEdit
     S.D.layReset.Position = Vector2.new(pX - 44, y + 12)
     S.ResetRect = S.LayoutEdit and { x = pX - 48, y = y + 6, w = 42, h = 22 } or nil
-    S.D.title.Text = S.truncateB(titleName, w - lw - 16 - 50 - searchW - (S.LayoutEdit and 70 or 26))
+    S.D.title.Text = S.truncateB(titleName, w - lw - 16 - 72 - searchW - (S.LayoutEdit and 70 or 26))
     if S.Cfg.preset == "Rainbow" and not S.Cfg.perfMode then
         -- Measure after title truncation; reserve the first control's entire hit area, including Reset while editing.
         S.Nyan.left = S.D.title.Position.X + S.TW(S.D.title, S.CHAR_WB) + 12
         S.Nyan.right = (S.ResetRect or S.PencilRect).x - 8
     end
     S.D.close.Position = Vector2.new(x + w - 20, y + 9)
+    S.D.min.Position = Vector2.new(x + w - 41, y + 9)
     do
         -- quarter arc in the bottom-right corner, 5 px in from the window edges
         local R = S.Const.GRIP_R
@@ -9586,6 +9625,7 @@ function S.frame()
     if S.Ripple.row then S.updateRipples() end
     if not S.Win.visible and S.D.winGlow then S.D.winGlow.Visible = false end
     if not S.Win.visible then S.updateGlyph(dt) end -- hides it
+    S.updateBubble()
 
     if not S.Win.visible then -- full-screen glass shrinks back after the menu closes
         S.perfSection("glassBlurRects")
@@ -9868,6 +9908,9 @@ function S.frame()
         if not consumed then
             if S.inRect(S.In.x, S.In.y, x + w - 24, y + 4, 22, 26) then
                 UI.Unload()
+                return
+            elseif S.inRect(S.In.x, S.In.y, x + w - 48, y + 4, 24, 26) then
+                S.setVisible(false)
                 return
             elseif S.inRect(S.In.x, S.In.y, x + w - 24, y + h - 24, 26, 26) then
                 S.Drag.mode = "resize"
